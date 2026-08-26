@@ -1,7 +1,7 @@
 {
-  "upstream": "https",
+  "upstream": "https://github.com/nihui/rife-ncnn-vulkan",
   "module_id": "rife",
-  "module_name": "//github.com/nihui/rife-ncnn-vulkan:RIFE 视频插帧",
+  "module_name": "RIFE 视频插帧",
   "module_version": "0.1.0",
   "adapted_from": "https://github.com/PegionFish/EntryPoint",
   "entrypoint_commit": "d74d40f1",
