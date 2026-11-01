@@ -52,12 +52,21 @@ EP_LOG_LEVEL = os.getenv("EP_LOG_LEVEL", "INFO")
 
 MODULE_DIR = Path(os.getenv("EP_MODULE_DIR", Path(__file__).resolve().parent))
 
-PLATFORM_KEY = {
+# 与 module.toml [runtime.binaries] 键位一致（平台词表 <os>-<arch>）。
+# T-62：未知平台不再静默回退 linux-x86_64——映射缺失时 PLATFORM_KEY=None，
+# resolve_ncnn_engine() 显式抛 UnsupportedPlatformError（服务仍可启动、health 正常，
+# 仅 vulkan 兜底后端拒绝执行）。
+_PLATFORM_MAP = {
     ("windows", "amd64"): "windows-x86_64",
+    ("windows", "arm64"): "windows-arm64",
     ("linux", "x86_64"): "linux-x86_64",
-}.get((platform.system().lower(), platform.machine().lower()), "linux-x86_64")
+}
+PLATFORM_KEY: Optional[str] = _PLATFORM_MAP.get(
+    (platform.system().lower(), platform.machine().lower())
+)
 NCNN_BINARY_NAMES = {
     "windows-x86_64": "rife-ncnn-vulkan.exe",
+    "windows-arm64": "rife-ncnn-vulkan.exe",
     "linux-x86_64": "rife-ncnn-vulkan",
 }
 MODEL_TARGET_DIRS = {
@@ -84,6 +93,10 @@ class ExperimentalError(RuntimeError):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+class UnsupportedPlatformError(ExperimentalError):
+    """T-62：宿主平台无 ncnn 引擎二进制映射——不再静默回退 linux-x86_64，显式不支持。"""
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +231,12 @@ def resolve_ncnn_engine() -> Path:
     env_override = os.getenv("EP_NCNN_ENGINE")
     if env_override and Path(env_override).is_file():
         return Path(env_override)
+    if PLATFORM_KEY is None:
+        detected = f"{platform.system().lower()}/{platform.machine().lower()}"
+        raise UnsupportedPlatformError(
+            f"no ncnn engine binary mapping for platform {detected} "
+            f"(supported: windows-amd64, windows-arm64, linux-x86_64)"
+        )
     name = NCNN_BINARY_NAMES.get(PLATFORM_KEY, "rife-ncnn-vulkan")
     candidate = MODULE_DIR / "bin" / PLATFORM_KEY / name
     if candidate.is_file():

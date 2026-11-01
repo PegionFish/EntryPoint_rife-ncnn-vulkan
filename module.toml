@@ -24,6 +24,12 @@ start_command = "{venv_python} {MODULE_DIR}/{entrypoint}"
 [runtime.binaries]
 linux-x86_64 = "bin/linux-x86_64/rife-ncnn-vulkan"
 windows-x86_64 = "bin/windows-x86_64/rife-ncnn-vulkan.exe"
+# T-62（2026-11-01）：windows-arm64 为自建交叉编译产物（VS2026 x64 主机 -A ARM64，
+# 源码 nihui/rife-ncnn-vulkan@a7532fc3 + ncnn@b4ba207，过程见
+# EntryPoint 主仓 reports/plan/2026-11-01-t62-ncnn-arm64.md）。与 windows-x86_64
+# 同模式：不随模块包分发、不入 git（bin/windows-arm64/ 仅 .gitkeep），
+# 由后续票 scp 放置到真机同路径。
+windows-arm64 = "bin/windows-arm64/rife-ncnn-vulkan.exe"
 
 [compute]
 backends = ["cuda", "rocm", "openvino", "vulkan", "cpu"]
