@@ -52,3 +52,9 @@ curl http://127.0.0.1:8921/health
 curl -X POST http://127.0.0.1:8921/predict/interpolate -H 'Content-Type: application/json' \
      -d '{"input_path":"/path/to/in.mp4","params":{"multiplier":2}}'
 ```
+
+## 模型下载源（2026-12-13 ModelScope 核实）
+
+- 三个变体在 ModelScope 均无可用等价源：`rife-v4.6-ncnn` 的整包 zip 无镜像
+  （`Tiandong/rife-ncnn-vulkan` 是二进制+模型目录、非 zip）；`Bash2X/RIFE-Models` 在 ModelScope
+  不存在（API 404）→ **保留 GitHub Release / HuggingFace 原源**。

@@ -74,6 +74,14 @@ MODEL_TARGET_DIRS = {
     "rife-v4.26-pkl": "rife-v426-pkl",
     "rife-v4.25-lite-pkl": "rife-v425lite-pkl",
 }
+DEFAULT_MODEL_ID = "rife-v4.6-ncnn"
+# 变体权重形态：ncnn(param/bin) 仅 vulkan 子进程可跑；torch(flownet.pkl) 仅 torch 后端可跑。
+# 用于显式 params.model 时提前拒绝 backend 形态不匹配的变体（避免落进错误分支后含糊报错）。
+MODEL_BACKEND_KIND = {
+    "rife-v4.6-ncnn": "ncnn",
+    "rife-v4.26-pkl": "torch",
+    "rife-v4.25-lite-pkl": "torch",
+}
 # nihui 整包内可选模型目录（params.model_name 选择，无需重复下载）
 NCNN_MODEL_SUBDIRS = ["rife-v4.6", "rife-v4", "rife-anime", "rife-UHD", "rife-HD",
                       "rife-v4.4", "rife-v2.4", "rife-v2.3"]
@@ -97,6 +105,10 @@ class ExperimentalError(RuntimeError):
 
 class UnsupportedPlatformError(ExperimentalError):
     """T-62：宿主平台无 ncnn 引擎二进制映射——不再静默回退 linux-x86_64，显式不支持。"""
+
+
+class ModelSelectionError(ValueError):
+    """params.model 非法（非字符串 / 未知 id / 与当前 EP_BACKEND 形态不匹配）→ 400 INVALID_PARAMS。"""
 
 
 # ---------------------------------------------------------------------------
@@ -195,20 +207,53 @@ def _mux_video(frames_dir: Path, fps: float, audio_src: Optional[Path], out_path
 
 
 def resolve_model_dir(model_id: str) -> tuple[Path, str]:
+    """解析变体模型目录。
+
+    统一语义（与 rembg / realesr 对齐）：
+      - EP_MODELS_ROOT/<target_dir> 优先；
+      - 仅当请求 id == 激活 EP_MODEL_ID（且 EP_MODEL_DIR 非空）时回退 EP_MODEL_DIR；
+      - EP_MODEL_ID 未注入（独立运行/旧部署）时，仅文档默认变体 DEFAULT_MODEL_ID
+        保留回退 EP_MODEL_DIR 的旧行为——显式请求其它变体不得落到激活目录。
+      - 候选目录均不存在 → ExperimentalError（沿用 rife 现有 501 约定），消息含预期路径。
+    """
     candidates: list[tuple[Path, str]] = []
     target = MODEL_TARGET_DIRS.get(model_id)
     if target and EP_MODELS_ROOT:
         candidates.append((Path(EP_MODELS_ROOT) / target, "variant override via EP_MODELS_ROOT"))
-    if EP_MODEL_DIR:
+    active_fallback_ok = (
+        bool(EP_MODEL_ID) and model_id == EP_MODEL_ID
+    ) or (not EP_MODEL_ID and model_id == DEFAULT_MODEL_ID)
+    if EP_MODEL_DIR and active_fallback_ok:
         candidates.append((Path(EP_MODEL_DIR), "active variant EP_MODEL_DIR"))
     for path, how in candidates:
         if path.is_dir():
             return path, how
     raise ExperimentalError(
         f"model '{model_id}' not present locally; expected one of: "
-        + ", ".join(str(p) for p, _ in candidates)
+        + (", ".join(str(p) for p, _ in candidates) or "<none: EP_MODELS_ROOT/EP_MODEL_DIR 未设置或不属于该变体>")
         + ". Download it via the platform model manager and extract the zip manually."
     )
+
+
+def validate_requested_model_backend(model_id: str) -> None:
+    """显式 params.model 的 backend 形态预检（仅在请求显式指定 model 时调用）。
+
+    保持缺省请求的既有行为不变；显式变体若与当前 EP_BACKEND 权重形态不符，
+    明确拒绝（400 INVALID_PARAMS），不落到错误分支里含糊报错、更不静默换模型。
+    """
+    kind = MODEL_BACKEND_KIND.get(model_id)
+    if kind == "ncnn" and EP_BACKEND != "vulkan":
+        raise ModelSelectionError(
+            f"model '{model_id}' 是 ncnn(param/bin) 变体，只能由 EP_BACKEND=vulkan 提供服务；"
+            f"当前 EP_BACKEND={EP_BACKEND!r}。请改选 pkl 变体（rife-v4.26-pkl / rife-v4.25-lite-pkl）"
+            "或经平台切换后端/激活变体并重启模块。"
+        )
+    if kind == "torch" and EP_BACKEND not in ("cuda", "rocm", "cpu"):
+        raise ModelSelectionError(
+            f"model '{model_id}' 是 torch(flownet.pkl) 变体，只能由 EP_BACKEND∈{{cuda,rocm,cpu}} 提供服务；"
+            f"当前 EP_BACKEND={EP_BACKEND!r}。请改选 ncnn 变体 rife-v4.6-ncnn（需 EP_BACKEND=vulkan）"
+            "或经平台切换后端/激活变体并重启模块。"
+        )
 
 
 def find_ncnn_model_dir(model_dir: Path, model_name: str) -> Optional[Path]:
@@ -415,8 +460,28 @@ def run_interpolate(input_path: Path, out_path: Path, params: dict) -> dict:
     out_fps = src_fps * multiplier if target_fps <= 0 else float(target_fps)
     passes = max(int(math.ceil(math.log2(max(multiplier, 1)))), 1)
 
-    model_id = str(params.get("model") or EP_MODEL_ID or "rife-v4.6-ncnn")
+    # ---- 请求级模型覆盖（params.model）----
+    # 缺省 / null / 空串 → 沿用激活 EP_MODEL_ID（再回退文档默认变体），不重载、不额外校验；
+    # 显式 id：必须是本 capability 可服务的已知变体，且与当前 EP_BACKEND 权重形态匹配；
+    # 未知 id / 形态不匹配 → ModelSelectionError（400 INVALID_PARAMS）；目录缺失 →
+    # ExperimentalError（沿用 rife 501 约定）。本 adapter 无进程内常驻引擎，
+    # 每次请求按解析出的变体目录直接分派（ncnn 子进程 / torch 权重），天然按请求切换。
+    raw_model = params.get("model")
+    if raw_model is None:
+        requested_model = ""
+    elif isinstance(raw_model, str):
+        requested_model = raw_model.strip()
+    else:
+        raise ModelSelectionError(f"params.model 需要字符串，得到: {raw_model!r}")
+    if requested_model and requested_model not in MODEL_TARGET_DIRS:
+        raise ModelSelectionError(
+            f"未知的模型变体: {requested_model!r}；可选: {', '.join(MODEL_TARGET_DIRS)}"
+        )
+    model_id = requested_model or EP_MODEL_ID or DEFAULT_MODEL_ID
+    if requested_model:
+        validate_requested_model_backend(model_id)
     model_dir, how = resolve_model_dir(model_id)
+    logger.info("model: %s (%s) -> %s", model_id, how, model_dir)
     _report_progress(5, "model resolved")
     # 默认取 manifest 默认变体 rife-v4.6 的模型子目录（params.model_name 可覆盖）；
     # 留空会让 find_ncnn_model_dir 按字典序误选 rife-HD
@@ -573,6 +638,9 @@ async def predict_interpolate(
             out_path = out_dir / f"{src.stem}_interp_{os.urandom(3).hex()}.mp4"
 
         meta = run_interpolate(src, out_path, params)
+    except ModelSelectionError as exc:
+        logger.warning("invalid model selection: %s", exc)
+        return _error(400, "INVALID_PARAMS", f"参数校验失败: {exc}")
     except ExperimentalError as exc:
         logger.warning("EXPERIMENTAL branch blocked: %s", exc.reason)
         return _error(501, "EXPERIMENTAL_NOT_IMPLEMENTED",
